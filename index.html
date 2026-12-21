@@ -35,8 +35,10 @@ pre{background:#fff;border:1px solid #ddd;border-radius:10px;padding:8px;max-hei
 <main id="app"></main>
 <script>
 "use strict";
-const OWNER = "kidsapp-builder-4827", REPO = "loli-world-content", BR = "main";
-const API = `https://api.github.com/repos/${OWNER}/${REPO}/contents/`;
+const OWNER = "mostafa-alshamndy", REPO = "loli-world-content", BR = "main";
+const REPO_ID = 1484355202;
+const REPO_API = `https://api.github.com/repos/${OWNER}/${REPO}`;
+const API = `${REPO_API}/contents/`;
 const RAW = `https://raw.githubusercontent.com/${OWNER}/${REPO}/${BR}/`;
 const SUBJECTS = {science:"علوم", life:"مهارات الحياة", arabic:"حروف عربية", english:"إنجليزي", logic:"منطق وألغاز", math:"أرقام", religion:"قيم دينية"};
 const GAMES = {g_honey:"اجمع العسل", g_whack:"امسك النحلة", g_count:"عدّ معي", g_simon:"لولي تقول", g_mem:"لعبة الذاكرة", g_pop:"فرقعة البالونات", g_odd:"اكتشف المختلف", g_order:"رتّب الأحداث", g_chest:"صندوق المفاجآت", g_magic:"لولي السحرية", g_ar:"ألعاب الحروف", g_math:"ألعاب الأرقام", g_sci:"اسأل العلماء", g_en:"كلمات إنجليزية", g_life:"مهارات الحياة", g_logic:"ألوان وأشكال وألغاز", g_rel:"قيمنا الجميلة"};
@@ -46,7 +48,7 @@ const root = document.getElementById("app");
 
 let token = localStorage.getItem("loli_admin_token") || "";
 let files = {}; // name -> {data, sha}
-let tab = "stories", note = null, editing = null, busy = false;
+let tab = "stories", note = null, editing = null, busy = false, writeUnconfirmed = false;
 
 // ---- same text rules as the app (spokenText / spokenKey) ----
 const EMOJI = /[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\uFE0F\u200D]/gu;
@@ -67,9 +69,10 @@ const b64d = (c) => new TextDecoder().decode(Uint8Array.from(atob(c.replace(/\s/
 async function gh(path, opts = {}) {
   const r = await fetch(API + path + (opts.method ? "" : `?ref=${BR}&t=${Date.now()}`), {
     ...opts,
+    redirect: "error",
     headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json", ...(opts.headers || {}) },
   });
-  if (r.status === 404) return null;
+  if (r.status === 404 && !opts.method) return null;
   if (!r.ok) { const e = new Error("http " + r.status); e.status = r.status; throw e; }
   return r.json();
 }
@@ -87,21 +90,51 @@ async function loadAll() {
   }
 }
 async function put(name, msg) {
+  if (writeUnconfirmed) throw new Error("reload before writing again");
   const f = files[name];
   const body = { message: msg, content: b64e(JSON.stringify(f.data, null, 1)), branch: BR };
   if (f.sha) body.sha = f.sha;
   const j = await gh(`packs/${name}.json`, { method: "PUT", body: JSON.stringify(body) });
+  if (!j?.content?.sha) throw new Error("missing content confirmation");
   f.sha = j.content.sha;
 }
 async function save(name, msg) {
   try {
     await put(name, msg);
-    await writeVoiceList();
-    note = { c: "ok", t: "تم الحفظ ✅ . في التطبيق: ولي الأمر ← المحتوى ← تحديث المحتوى الآن. قد يتأخر ظهوره حتى 5 دقائق." };
   } catch (e) {
-    if (e.status === 409 || e.status === 422) { await loadAll(); note = { c: "err", t: "تم تعديل الملف من مكان آخر. حمّلنا آخر نسخة، أعد المحاولة." }; }
-    else if (e.status === 401 || e.status === 403) note = { c: "err", t: "التوكن غير صالح أو انتهى. سجّل الخروج وأدخل توكن جديد." };
-    else note = { c: "err", t: "تعذر الحفظ (" + e.message + ")" };
+    if (e.status === 409 || e.status === 422) {
+      try {
+        await loadAll();
+        note = { c: "err", t: "لم يُقبل حفظ المحتوى. حمّلنا آخر نسخة؛ راجعها قبل المحاولة من جديد." };
+      } catch (_) {
+        writeUnconfirmed = true;
+        note = { c: "err", t: "لم يُقبل حفظ المحتوى، وتعذر تحميل آخر نسخة. أعد تحميل الصفحة قبل المحاولة من جديد." };
+      }
+    } else if (e.status === 401 || e.status === 403) {
+      note = { c: "err", t: "لم يُقبل حفظ المحتوى. راجع صلاحية الدخول والكتابة لهذا المستودع." };
+    } else {
+      writeUnconfirmed = true;
+      note = { c: "err", t: "تعذر تأكيد حفظ المحتوى. أعد تحميل الصفحة وتحقق من التغيير قبل إعادة الحفظ." };
+    }
+    return false;
+  }
+  try {
+    await writeVoiceList();
+  } catch (_) {
+    note = { c: "info", t: "تم حفظ المحتوى، لكن تعذر تأكيد تحديث قائمة طلبات الصوت. لا تعِد إضافة نفس العنصر.", retryVoice: true };
+    return true;
+  }
+  note = { c: "ok", t: "تم حفظ المحتوى وتحديث قائمة طلبات الصوت. في التطبيق: ولي الأمر ← المحتوى ← تحديث المحتوى الآن." };
+  return true;
+}
+
+async function retryVoiceOnly() {
+  try {
+    await loadAll();
+    await writeVoiceList();
+    note = { c: "ok", t: "تم تحديث قائمة طلبات الصوت. لم نعد كتابة أي ملف محتوى." };
+  } catch (_) {
+    note = { c: "info", t: "المحتوى محفوظ، لكن تعذر تأكيد تحديث قائمة طلبات الصوت.", retryVoice: true };
   }
 }
 
@@ -132,10 +165,11 @@ async function writeVoiceList() {
   const cur = await gh("packs/voice_needed.json");
   const b = { message: "voice list", content: b64e(body), branch: BR };
   if (cur) b.sha = cur.sha;
-  await gh("packs/voice_needed.json", { method: "PUT", body: JSON.stringify(b) });
+  const saved = await gh("packs/voice_needed.json", { method: "PUT", body: JSON.stringify(b) });
+  if (!saved?.content?.sha) throw new Error("missing voice-list confirmation");
 }
 async function exists(file) {
-  try { const r = await fetch(RAW + "audio/" + file + ".mp3?t=" + Date.now(), { method: "HEAD" }); return r.ok; } catch (_) { return false; }
+  try { const r = await fetch(RAW + "audio/" + file + ".mp3?t=" + Date.now(), { method: "HEAD", redirect: "error" }); return r.ok; } catch (_) { return false; }
 }
 
 // ---- views ----
@@ -144,6 +178,7 @@ function render() {
   if (!token) return login();
   root.append(el("button", { className: "y", textContent: "تسجيل الخروج", onclick: () => { localStorage.removeItem("loli_admin_token"); token = ""; files = {}; render(); } }));
   if (note) root.append(el("div", { className: "msg " + note.c, textContent: note.t }));
+  if (note?.retryVoice) root.append(btn("إعادة تحديث قائمة طلبات الصوت فقط", "g", () => guarded(retryVoiceOnly)));
   if (editing) return editing.kind === "story" ? storyForm() : editing.kind === "riddle" ? riddleForm() : weeklyForm();
   const tabs = el("div", { className: "tabs" });
   for (const [k, t] of [["stories", "قصص"], ["riddles", "ألغاز"], ["weekly", "تحديات"], ["voice", "أصوات"], ["settings", "إعدادات"], ["stats", "إحصائيات"]]) {
@@ -167,8 +202,8 @@ function login() {
       el("button", { className: "g big", textContent: "دخول", onclick: async () => {
         token = inp.value.trim();
         try {
-          const r = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}`, { headers: { Authorization: "Bearer " + token } });
-          if (!r.ok) throw 0;
+          const r = await fetch(REPO_API, { redirect: "error", headers: { Authorization: "Bearer " + token } });
+          if (!r.ok || (await r.json()).id !== REPO_ID) throw new Error("unexpected content repository");
           localStorage.setItem("loli_admin_token", token); note = null; render();
         } catch (_) { token = ""; note = { c: "err", t: "التوكن غير صحيح" }; render(); }
       } }),
@@ -260,8 +295,7 @@ function storyForm() {
     }
     const list = e.off ? files.stories.data.stories_off : files.stories.data.stories;
     if (e.i >= 0) list[e.i] = st; else list.push(st);
-    await save("stories", "story: " + st.id);
-    if (note && note.c === "ok") editing = null;
+    if (await save("stories", "story: " + st.id)) editing = null;
   })), btn("إلغاء", "y big", () => { editing = null; note = null; render(); }));
   root.append(f);
 }
@@ -288,7 +322,7 @@ function riddleForm() {
       const x = { q: q.value.trim(), a: a.value.trim(), voice: voice.checked };
       const list = e.off ? files.riddles.data.riddles_off : files.riddles.data.riddles;
       if (e.i >= 0) list[e.i] = x; else list.push(x);
-      await save("riddles", "riddle"); if (note && note.c === "ok") editing = null;
+      if (await save("riddles", "riddle")) editing = null;
     })), btn("إلغاء", "y big", () => { editing = null; note = null; render(); })]));
 }
 
@@ -314,7 +348,7 @@ function weeklyForm() {
       const x = { g: g.value, n: k, e: em.value.trim() || "⭐", t: t.value.trim() || `العب «${GAMES[g.value]}» ${k} مرات` };
       const list = e.off ? files.weekly.data.weekly_off : files.weekly.data.weekly;
       if (e.i >= 0) list[e.i] = x; else list.push(x);
-      await save("weekly", "weekly"); if (note && note.c === "ok") editing = null;
+      if (await save("weekly", "weekly")) editing = null;
     })), btn("إلغاء", "y big", () => { editing = null; note = null; render(); })]));
 }
 
@@ -344,8 +378,8 @@ function settingsView() {
     num("launch_discount_pct", "خصم الإطلاق %"), num("premium_usd", "سعر Premium بالدولار"), num("family_usd", "سعر Family بالدولار"),
     btn("💾 حفظ", "g big", () => guarded(async () => {
       c.updated = new Date().toISOString().slice(0, 10);
-      try { await put("config", "config"); note = { c: "ok", t: "تم الحفظ ✅ . يصل للتطبيق عند فتحه التالي." }; }
-      catch (e) { note = { c: "err", t: "تعذر الحفظ (" + e.message + ")" }; }
+      try { await put("config", "config"); note = { c: "ok", t: "تم حفظ الإعدادات. في التطبيق: ولي الأمر ← المحتوى ← تحديث المحتوى الآن." }; }
+      catch (_) { writeUnconfirmed = true; note = { c: "err", t: "تعذر تأكيد حفظ الإعدادات. أعد تحميل الصفحة للتحقق قبل إعادة الحفظ." }; }
     })),
   ]));
   root.append(el("p", { className: "small", textContent: "التطبيق الحالي لا يحتوي على ميزات مدفوعة بعد، فتشغيل المفتاح لا يغيّر شيئاً حتى تُضاف الميزات في نسخة لاحقة." }));
@@ -358,10 +392,10 @@ async function statsView() {
     for (const s of Object.keys(SUBJECTS)) { const j = await gh(`packs/bank_${s}.json`); if (j) rows.push(`${SUBJECTS[s]}: ${JSON.parse(b64d(j.content)).bank.length} سؤال`); }
     const st = files.stories.data; rows.push(`القصص المنشورة: ${(st.stories || []).length}`);
     const au = await gh("audio"); if (Array.isArray(au)) rows.push(`مقاطع صوتية: ${au.length}`);
-    const cm = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/commits?per_page=1`, { headers: { Authorization: "Bearer " + token } });
+    const cm = await fetch(`${REPO_API}/commits?per_page=1`, { redirect: "error", headers: { Authorization: "Bearer " + token } });
     if (cm.ok) { const c = (await cm.json())[0]; rows.push(`آخر تحديث للمحتوى: ${c.commit.committer.date.slice(0, 16).replace("T", " ")}`); }
     for (const kind of ["views", "clones"]) {
-      const r = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/traffic/${kind}`, { headers: { Authorization: "Bearer " + token } });
+      const r = await fetch(`${REPO_API}/traffic/${kind}`, { redirect: "error", headers: { Authorization: "Bearer " + token } });
       if (r.ok) { const j = await r.json(); rows.push(`${kind === "views" ? "زيارات المستودع" : "نسخ المستودع"} (14 يوماً): ${j.count} (${j.uniques} فريد)`); }
       else rows.push(`${kind}: غير متاح بهذا التوكن`);
     }
